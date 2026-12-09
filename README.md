@@ -12,6 +12,7 @@
 ### A real-time terminal network traffic analyzer and lightweight intrusion detection system (NIDS).
 
 [![CI](https://github.com/Luciano-Sparti/panopticon/actions/workflows/ci.yml/badge.svg)](https://github.com/Luciano-Sparti/panopticon/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/luciano-sparti/panopticon/badge)](https://scorecard.dev/viewer/?uri=github.com/luciano-sparti/panopticon)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-F16061?logo=ko-fi&logoColor=white)](https://ko-fi.com/lucianosp)
 [![Python: 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![Built with Rich](https://img.shields.io/badge/TUI-Rich-magenta.svg)](https://rich.readthedocs.io/)
@@ -371,6 +372,30 @@ Contributions, bug reports, and suggestions are welcome!
 3. Install development dependencies: `pip install ".[dev]"`
 4. Run tests and lint checks: `pytest && ruff check panopticon && mypy panopticon`
 5. Open a pull request against `main`.
+
+---
+
+## 🔗 Supply Chain & Release Verification
+
+Every tagged release (`v*`) is built in hardened GitHub Actions runners with SHA-pinned actions, least-privilege tokens, `pip-audit` / Gitleaks gates, and ships with verifiable supply-chain artifacts:
+
+- **SLSA Build Provenance & SPDX SBOM Attestations** (GitHub Artifact Attestations)
+- **Keyless Sigstore Cosign Bundles** (`.sigstore.json`) for wheel/sdist packages and `SHA256SUMS`
+- **Continuous OpenSSF Scorecard** monitoring
+
+```bash
+# Verify GitHub SLSA provenance & SBOM attestation
+gh attestation verify panopticon-*.whl --owner luciano-sparti
+
+# Verify keyless Sigstore Cosign bundle
+cosign verify-blob \
+  --bundle panopticon-*.whl.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp "^https://github.com/luciano-sparti/panopticon/.github/workflows/release.yml@refs/tags/v" \
+  panopticon-*.whl
+```
+
+To report a security issue, see [SECURITY.md](SECURITY.md).
 
 ---
 
