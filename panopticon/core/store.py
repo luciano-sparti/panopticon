@@ -107,6 +107,7 @@ class StateStore:
         self._acc_pkts = 0
         self._acc_bytes = 0
         self._acc_size_sum = 0
+        self._last_event_ts: float | None = None
 
     # ------------------------------------------------------------------
     # Mutation API (called by the pipeline worker thread)
@@ -163,6 +164,11 @@ class StateStore:
             if event.sni and event.dst:
                 self._hostnames[event.dst] = event.sni
 
+            for ans_ip, domain in event.dns_answers:
+                if ans_ip and domain:
+                    self._hostnames[ans_ip] = domain
+
+            self._last_event_ts = ts
             self._track_session(event, ts)
 
             self._acc_pkts += 1
@@ -343,6 +349,15 @@ class StateStore:
         """Snapshot of this host's own IPs (for stream direction markers)."""
         with self._lock:
             return set(self._self_ips)
+
+    def latest_event_time(self) -> float | None:
+        """Timestamp of the most recently ingested packet, or None."""
+        with self._lock:
+            return self._last_event_ts
+
+    def lookup_threat(self, ip: str):
+        """Query the attached enricher for threat intelligence on ``ip``."""
+        return self._enricher.lookup_threat(ip)
 
     def snapshot_sessions(self, ip: str | None = None, limit: int = 50) -> list[dict]:
         """Most recently seen sessions, newest first.

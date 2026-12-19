@@ -122,6 +122,12 @@ def render_stream_table(
             ]
         )
         table.add_row(*row)
+    if not events:
+        empty_row: list[str | Text] = [Text("—", style="dim")]
+        if self_ips:
+            empty_row.append("")
+        empty_row.extend(["", Text("listening… no matching packets", style="dim"), "", "", "", ""])
+        table.add_row(*empty_row)
     return table
 
 
@@ -333,6 +339,7 @@ def render_host_inspector(
     proto_mix: dict[str, int] | None = None,
     first_seen: float | None = None,
     sessions: list[dict] | None = None,
+    threat_info=None,
 ) -> Table:
     """Render a deep-dive inspection table for a selected host.
 
@@ -363,6 +370,20 @@ def render_host_inspector(
         name = talker_data.get("name")
         if name:
             table.add_row("Hostname", name)
+        geo = talker_data.get("geo") or ""
+        asn = talker_data.get("asn") or ""
+        org = talker_data.get("org") or ""
+        geo_parts = [p for p in (geo, f"{asn} {org}".strip()) if p]
+        if geo_parts:
+            table.add_row("GeoIP / ASN", " · ".join(geo_parts))
+    if threat_info is not None and getattr(threat_info, "is_threat", False):
+        table.add_row(
+            "Threat Intel",
+            Text(
+                f"⛔ {threat_info.threat_type} ({threat_info.source}: {threat_info.description})",
+                style="bold red",
+            ),
+        )
     if first_seen is not None:
         table.add_row("First Seen", _fmt_time(first_seen))
     table.add_row("Total Packets", f"{pkts:,}")
@@ -421,6 +442,8 @@ def render_help(enable_kill: bool = False) -> Table:
     lines = [
         ("q", "quit"),
         ("↑/↓, j, C-n", "select talker (C-p selects up)"),
+        ("/", "search / filter live stream (Esc clears)"),
+        ("f", "cycle BPF filter preset (all → web → dns → non-lan → suspicious)"),
         ("Space", "freeze / resume stream"),
         ("m", "toggle sort metric (bytes/pkts)"),
         ("1-4, Tab, 0", "zoom panes / show all"),
@@ -428,7 +451,7 @@ def render_help(enable_kill: bool = False) -> Table:
         ("p", "pin / unpin selected host"),
         ("t / T", "add / remove tag on selected host"),
         ("!", "cycle alert severity filter (all → warn+ → critical)"),
-        ("Esc", "close overlay · clear selection · cancel prompt"),
+        ("Esc", "close overlay · clear search/selection · cancel prompt"),
     ]
     if enable_kill:
         lines.append(("k, x", "scoped kill of selected host's flow (confirm y/n)"))

@@ -2,10 +2,9 @@
 
 Provides fast, zero-external-dependency offline IP enrichment:
 - Maps public IP addresses to Country code/name, Autonomous System (ASN), and Organization
-  (e.g., AS15169 Google LLC, AS13335 Cloudflare, AS16509 Amazon AWS).
-- Built-in cached threat intelligence feeds (Tor exit nodes, C2 infrastructure, botnets)
-  supporting custom external feed ingestion.
-- Thread-safe caching for zero-latency lookups during high-speed traffic processing.
+  using Longest-Prefix Match (LPM) across built-in and custom CIDR databases.
+- Built-in and custom threat intelligence feeds supporting both exact IPs and CIDRs.
+- Thread-safe LRU-bounded caching for zero-latency lookups during high-speed traffic processing.
 """
 
 from __future__ import annotations
@@ -15,8 +14,12 @@ import ipaddress
 import json
 import os
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Union
+from typing import Union
+
+IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+MAX_GEO_CACHE = 10_000
 
 
 @dataclass(frozen=True)
@@ -53,9 +56,7 @@ class ThreatIntelInfo:
     description: str
 
 
-# Built-in curated offline ASN and Geo database for major global infrastructures,
-# CDNs, cloud providers, and authoritative resolvers.
-_ASNRangeItem = tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], str, str, str, str]
+_ASNRangeItem = tuple[IPNetwork, str, str, str, str]
 _BUILTIN_ASN_RANGES: list[_ASNRangeItem] = [
     # Google
     (ipaddress.ip_network("8.8.8.0/24"), "US", "United States", "AS15169", "Google LLC"),
@@ -95,13 +96,10 @@ _BUILTIN_ASN_RANGES: list[_ASNRangeItem] = [
     (ipaddress.ip_network("198.27.64.0/18"), "CA", "Canada", "AS16276", "OVH SAS"),
 ]
 
-# Built-in curated threat intel indicators (Tor exit nodes, C2 channels, botnets).
 _BUILTIN_THREAT_IPS: dict[str, tuple[str, str, str]] = {
-    # Tor exit node sample fixtures
     "185.220.101.5": ("tor_exit", "Tor Project", "Known Tor Exit Node relay"),
     "185.220.101.6": ("tor_exit", "Tor Project", "Known Tor Exit Node relay"),
     "198.98.56.146": ("tor_exit", "Tor Project", "Known Tor Exit Node relay"),
-    # Known malicious C2 / malware infrastructure
     "194.26.29.112": ("c2_server", "abuse.ch Feodo", "Active Emotet/QakBot C2 server"),
     "45.142.214.24": ("c2_server", "AlienVault OTX", "Cobalt Strike team server beacon"),
     "91.240.118.172": ("botnet", "abuse.ch SSLBL", "Malicious SSL botnet controller"),
@@ -109,20 +107,25 @@ _BUILTIN_THREAT_IPS: dict[str, tuple[str, str, str]] = {
 
 
 class GeoEnricher:
-    """Thread-safe offline GeoIP, ASN, and Threat Intelligence enricher."""
+    """Thread-safe offline GeoIP, ASN (LPM), and IP/CIDR Threat Intelligence enricher."""
 
     def __init__(
         self,
         custom_asn_db: str | None = None,
         threat_feed: str | None = None,
+        max_cache_size: int = MAX_GEO_CACHE,
     ) -> None:
         self._lock = threading.Lock()
-        self._asn_ranges: list[tuple[Any, str, str, str, str]] = list(_BUILTIN_ASN_RANGES)
+        self._max_cache_size = max(1, max_cache_size)
+        self._asn_ranges: list[_ASNRangeItem] = sorted(
+            _BUILTIN_ASN_RANGES, key=lambda item: item[0].prefixlen, reverse=True
+        )
         self._threats: dict[str, ThreatIntelInfo] = {
             ip: ThreatIntelInfo(is_threat=True, threat_type=t[0], source=t[1], description=t[2])
             for ip, t in _BUILTIN_THREAT_IPS.items()
         }
-        self._geo_cache: dict[str, GeoASNInfo | None] = {}
+        self._threat_networks: list[tuple[IPNetwork, ThreatIntelInfo]] = []
+        self._geo_cache: OrderedDict[str, GeoASNInfo | None] = OrderedDict()
 
         if custom_asn_db and os.path.exists(custom_asn_db):
             self.load_custom_asn_db(custom_asn_db)
@@ -130,12 +133,24 @@ class GeoEnricher:
         if threat_feed and os.path.exists(threat_feed):
             self.load_threat_feed(threat_feed)
 
-    def load_custom_asn_db(self, path: str) -> int:
-        """Load custom CIDR -> (country_code, country_name, asn, org) records from JSON or CSV.
+    def _add_threat_indicator(self, indicator: str, info: ThreatIntelInfo) -> bool:
+        raw = indicator.strip()
+        if not raw:
+            return False
+        if "/" in raw:
+            try:
+                net = ipaddress.ip_network(raw, strict=False)
+            except ValueError:
+                return False
+            self._threat_networks.append((net, info))
+            return True
+        self._threats[raw] = info
+        return True
 
-        Returns count of loaded ranges.
-        """
+    def load_custom_asn_db(self, path: str) -> int:
+        """Load custom CIDR -> (country_code, country_name, asn, org) records from JSON or CSV."""
         loaded = 0
+        custom_entries: list[_ASNRangeItem] = []
         try:
             if path.endswith(".json"):
                 with open(path, encoding="utf-8") as fh:
@@ -144,8 +159,8 @@ class GeoEnricher:
                         cidr = item.get("cidr")
                         if not cidr:
                             continue
-                        net = ipaddress.ip_network(cidr)
-                        self._asn_ranges.append(
+                        net = ipaddress.ip_network(cidr, strict=False)
+                        custom_entries.append(
                             (
                                 net,
                                 item.get("country_code", "XX"),
@@ -160,8 +175,8 @@ class GeoEnricher:
                     reader = csv.reader(fh)
                     for row in reader:
                         if len(row) >= 5:
-                            net = ipaddress.ip_network(row[0].strip())
-                            self._asn_ranges.append(
+                            net = ipaddress.ip_network(row[0].strip(), strict=False)
+                            custom_entries.append(
                                 (
                                     net,
                                     row[1].strip(),
@@ -174,29 +189,34 @@ class GeoEnricher:
         except Exception:  # noqa: BLE001
             return 0
         with self._lock:
+            # Custom entries prepend before built-ins so ties favor custom overrides,
+            # and stable sort by prefixlen descending implements Longest-Prefix Match.
+            self._asn_ranges = sorted(
+                custom_entries + self._asn_ranges,
+                key=lambda item: item[0].prefixlen,
+                reverse=True,
+            )
             self._geo_cache.clear()
         return loaded
 
     def load_threat_feed(self, path: str) -> int:
-        """Load threat feed containing malicious IPs/CIDRs from JSON or text file.
-
-        Returns count of loaded threats.
-        """
+        """Load threat feed containing malicious IPs or CIDRs from JSON or text file."""
         loaded = 0
         try:
             if path.endswith(".json"):
                 with open(path, encoding="utf-8") as fh:
                     items = json.load(fh)
                     for item in items:
-                        ip = item.get("ip")
-                        if ip:
-                            self._threats[ip.strip()] = ThreatIntelInfo(
+                        indicator = item.get("ip") or item.get("cidr")
+                        if indicator:
+                            info = ThreatIntelInfo(
                                 is_threat=True,
                                 threat_type=item.get("type", "malicious_ip"),
                                 source=item.get("source", "custom_feed"),
                                 description=item.get("description", "Reported threat"),
                             )
-                            loaded += 1
+                            if self._add_threat_indicator(str(indicator), info):
+                                loaded += 1
             else:
                 with open(path, encoding="utf-8") as fh:
                     for line in fh:
@@ -204,58 +224,79 @@ class GeoEnricher:
                         if not line or line.startswith("#"):
                             continue
                         parts = line.split()
-                        ip = parts[0]
+                        indicator = parts[0]
                         ttype = parts[1] if len(parts) > 1 else "malicious_ip"
-                        self._threats[ip] = ThreatIntelInfo(
+                        info = ThreatIntelInfo(
                             is_threat=True,
                             threat_type=ttype,
                             source=os.path.basename(path),
                             description="Reported malicious address",
                         )
-                        loaded += 1
+                        if self._add_threat_indicator(indicator, info):
+                            loaded += 1
         except Exception:  # noqa: BLE001
             return 0
+        with self._lock:
+            self._threat_networks.sort(key=lambda item: item[0].prefixlen, reverse=True)
         return loaded
 
+    def _cache_put(self, ip: str, value: GeoASNInfo | None) -> None:
+        self._geo_cache[ip] = value
+        self._geo_cache.move_to_end(ip)
+        while len(self._geo_cache) > self._max_cache_size:
+            self._geo_cache.popitem(last=False)
+
     def lookup_geo_asn(self, ip: str) -> GeoASNInfo | None:
-        """Look up Country and ASN info for ``ip``, or None if private/unknown."""
+        """Look up Country and ASN info for ``ip`` (LPM), or None if private/unknown."""
         if not ip:
             return None
         with self._lock:
             if ip in self._geo_cache:
+                self._geo_cache.move_to_end(ip)
                 return self._geo_cache[ip]
 
         try:
             addr = ipaddress.ip_address(ip)
         except ValueError:
             with self._lock:
-                self._geo_cache[ip] = None
+                self._cache_put(ip, None)
             return None
 
-        # Exclude RFC 1918 / loopback / link-local
         if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_private:
             with self._lock:
-                self._geo_cache[ip] = None
+                self._cache_put(ip, None)
             return None
 
         matched: GeoASNInfo | None = None
         for net, cc, cname, asn, org in self._asn_ranges:
-            if addr in net:
+            if addr.version == net.version and addr in net:
                 matched = GeoASNInfo(country_code=cc, country_name=cname, asn=asn, org=org)
                 break
 
         with self._lock:
-            self._geo_cache[ip] = matched
+            self._cache_put(ip, matched)
         return matched
 
     def lookup_threat(self, ip: str) -> ThreatIntelInfo | None:
-        """Look up ``ip`` in the cached threat intelligence feed."""
+        """Look up ``ip`` against exact IP indicators and CIDR threat networks."""
         if not ip:
             return None
-        return self._threats.get(ip.strip())
+        key = ip.strip()
+        exact = self._threats.get(key)
+        if exact is not None:
+            return exact
+        if not self._threat_networks:
+            return None
+        try:
+            addr = ipaddress.ip_address(key)
+        except ValueError:
+            return None
+        for net, info in self._threat_networks:
+            if addr.version == net.version and addr in net:
+                return info
+        return None
 
 
-# Global default enricher instance
 _DEFAULT_ENRICHER: GeoEnricher | None = None
 _ENRICHER_LOCK = threading.Lock()
 

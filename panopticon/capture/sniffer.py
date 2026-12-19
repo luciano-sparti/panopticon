@@ -254,6 +254,8 @@ class AFPacketSniffer:
         self._store = store
         self._bpf_filter = bpf_filter
         self._running = False
+        self._started = False
+        self._finished = False
         self._exception: BaseException | None = None
         self._sock: socket.socket | None = None
         self._stop_event = threading.Event()
@@ -277,9 +279,12 @@ class AFPacketSniffer:
 
     @property
     def capture_failed(self) -> bool:
-        return self._exception is not None or (not self._running and not self._stop_event.is_set())
+        if self._exception is not None:
+            return True
+        return self._started and self._finished and not self._stop_event.is_set()
 
     def start(self) -> None:
+        self._started = True
         self._thread.start()
 
     def _run(self) -> None:
@@ -312,6 +317,7 @@ class AFPacketSniffer:
             self._exception = exc
         finally:
             self._running = False
+            self._finished = True
             if self._sock is not None:
                 with contextlib.suppress(Exception):
                     self._sock.close()
@@ -345,7 +351,9 @@ class Sniffer:
         self._interface = interface
         self._bpf_filter = bpf_filter or None
         self._engine = engine.lower().strip()
-        if self._engine == "af_packet" and hasattr(socket, "AF_PACKET"):
+        # AF_PACKET raw sockets do not attach libpcap BPF filters directly;
+        # fall back to AsyncSniffer whenever a BPF filter expression is active.
+        if self._engine == "af_packet" and hasattr(socket, "AF_PACKET") and not self._bpf_filter:
             self._impl: Any = AFPacketSniffer(
                 interface=interface,
                 packet_queue=packet_queue,

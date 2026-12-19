@@ -222,7 +222,8 @@ def test_tls_sni_extracts_hostname():
     )
     ev = parse(pkt)
     assert ev.hostname == "chat.example.com"
-    assert ev.hostname_ip == "10.0.0.9"
+    assert ev.hostname_ip == "1.2.3.4"
+    assert ev.sni == "chat.example.com"
 
 
 def test_tls_sni_ignored_on_non_443():

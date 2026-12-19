@@ -49,6 +49,7 @@ def legend_text(enable_kill: bool = False) -> str:
     parts = [
         "q quit",
         "↑/↓ select",
+        "/ search",
         "Space freeze",
         "m metric",
         "f filter",
@@ -107,6 +108,7 @@ class UIControls:
         # Alert severity filter: None=all, "warn"=warn+critical, "critical".
         self.alert_filter: str | None = None
         self.active_preset: str = "all"
+        self.stream_search: str = ""
 
     # ------------------------------------------------------------------
     # Key input
@@ -160,6 +162,9 @@ class UIControls:
                 self._set_status("help closed")
             elif self.inspecting_ip is not None:
                 self.inspecting_ip = None
+            elif self.stream_search:
+                self.stream_search = ""
+                self._set_status("stream search cleared")
             elif self.selected_ip is not None:
                 self.selected_ip = None
                 self._set_status("selection cleared")
@@ -212,6 +217,8 @@ class UIControls:
             info = BPF_PRESETS[self.active_preset]
             filter_str = f" [{info['filter']}]" if info["filter"] else ""
             self._set_status(f"preset: {info['name']}{filter_str}")
+        elif b == b"/":
+            self._begin_search_prompt()
         elif b == b"p":
             self._toggle_pin()
 
@@ -239,7 +246,10 @@ class UIControls:
             self._set_status("prompt cancelled")
             return
         if b in (b"\r", b"\n"):
-            self._submit_tag_prompt()
+            if prompt["kind"] == "search":
+                self._submit_search_prompt()
+            else:
+                self._submit_tag_prompt()
         elif b in (b"\x7f", b"\x08"):
             if not prompt["buffer"]:
                 # Backspace on an empty buffer cancels the prompt.
@@ -292,6 +302,21 @@ class UIControls:
         else:
             self._store.add_tag(ip, PINNED_TAG)
             self._set_status(f"pinned {ip}")
+
+    def _begin_search_prompt(self) -> None:
+        self.prompt = {"kind": "search", "buffer": self.stream_search}
+
+    def _submit_search_prompt(self) -> None:
+        prompt = self.prompt
+        self.prompt = None
+        if prompt is None:
+            return
+        query = prompt["buffer"].strip()
+        self.stream_search = query
+        if query:
+            self._set_status(f"stream search: {query!r} (Esc to clear)")
+        else:
+            self._set_status("stream search cleared")
 
     def _begin_tag_prompt(self) -> None:
         ip = self.selected_ip
@@ -380,6 +405,8 @@ class UIControls:
             if prompt["kind"] == "confirm":
                 pids = ", ".join(str(pid) for pid in prompt["pids"])
                 return f"kill {prompt['ip']} via local port {prompt['port']} (pid(s) {pids})? [y/n]"
+            if prompt["kind"] == "search":
+                return f"search stream: {prompt['buffer']}▏"
             verb = "tag" if prompt["kind"] == "add" else "remove tag"
             return f"{verb} {prompt['ip']}: {prompt['buffer']}▏"
 

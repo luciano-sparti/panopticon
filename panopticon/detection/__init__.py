@@ -3,6 +3,7 @@
 from .bandwidth import BandwidthDetector
 from .base import ALERT_COOLDOWN, BaseDetector, DetectorEngine
 from .beacon import BeaconDetector
+from .dns_anomaly import DnsAnomalyDetector
 from .high_port import HighPortDetector
 from .plaintext import PlaintextDetector
 from .port_knock import PortKnockDetector
@@ -16,6 +17,7 @@ __all__ = [
     "BaseDetector",
     "BeaconDetector",
     "DetectorEngine",
+    "DnsAnomalyDetector",
     "HighPortDetector",
     "PlaintextDetector",
     "PortKnockDetector",

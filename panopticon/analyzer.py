@@ -1,19 +1,10 @@
-"""Panopticon CLI entry point (Phases 2 + 4 wiring).
+"""Panopticon CLI entry point (live capture + offline PCAP replay).
 
-Starts the sniffer + pipeline worker + streaming exporters, maintains the
-state store, drives the Rich snapshot dashboard + non-blocking q-to-quit
-(``--no-ui`` disables it for headless/CI), and shuts everything down
-gracefully on SIGINT/SIGTERM or the ``q`` key: the sniffer socket is closed,
-the queue is drained, and exporters are flushed.
-
-Clock contract: alert dedup (``DetectorEngine``), detector TTL pruning, and
-the state-store talker TTL all assume a single consistent clock. Live
-captures satisfy this because ``PacketEvent.timestamp`` (epoch, from
-``pkt.time``) and the prune wall clock are the same time base; the prune
-loop passes one ``now`` to every prune call so they stay consistent with
-each other. Synthetic/replayed feeds must put ``event.timestamp`` on a
-single monotonic clock (and use the same ``now`` for pruning) so that state
-is not purged out from under the pipeline.
+Starts the live sniffer (or offline ``PcapReplaySniffer``) + pipeline worker +
+streaming exporters, maintains the state store, drives the Rich snapshot
+dashboard + non-blocking q-to-quit (``--no-ui`` disables it for headless/CI),
+and shuts everything down gracefully on SIGINT/SIGTERM, the ``q`` key, or EOF
+in headless PCAP replay mode.
 """
 
 from __future__ import annotations
@@ -25,6 +16,9 @@ import queue
 import signal
 import sys
 import threading
+import time
+from collections import Counter
+from typing import Any
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -37,6 +31,7 @@ else:
 from panopticon import __version__
 from panopticon.capture import (
     BPF_PRESETS,
+    PcapReplaySniffer,
     Sniffer,
     auto_detect_interface,
     preflight,
@@ -51,6 +46,7 @@ from panopticon.detection import (
     BandwidthDetector,
     BeaconDetector,
     DetectorEngine,
+    DnsAnomalyDetector,
     HighPortDetector,
     PlaintextDetector,
     PortKnockDetector,
@@ -61,6 +57,7 @@ from panopticon.detection import (
 from panopticon.export import AlertExportWriter, CsvExportWriter, PcapExportWriter
 from panopticon.pipeline import PipelineWorker
 from panopticon.ui import KeyboardWatcher, UIControls, build_dashboard
+from panopticon.ui.tables import rank_talkers
 
 DEFAULT_REFRESH = 0.5
 DEFAULT_QUEUE_SIZE = 10000
@@ -88,6 +85,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Network interface to sniff (default: auto-detect)",
     )
     parser.add_argument(
+        "--pcap",
+        default="",
+        help="Replay an offline .pcap/.pcapng file instead of live capture (no root needed)",
+    )
+    parser.add_argument(
+        "--replay-speed",
+        type=float,
+        default=0.0,
+        help="PCAP replay speed multiplier: 0=max speed, 1=real-time, 2=2x (default: %(default)s)",
+    )
+    parser.add_argument(
         "--filter",
         default="",
         help='BPF filter, e.g. "tcp or udp" (default: none)',
@@ -107,6 +115,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--export-csv",
         default="session.csv",
         help="CSV path for the flow log (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--export-summary",
+        default="",
+        help="Optional JSON path to write a structured session summary on exit",
     )
     parser.add_argument(
         "--queue-size",
@@ -184,10 +197,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sliding window (s) for port-knock counting (default: %(default)s)",
     )
     parser.add_argument(
+        "--dns-nxdomain-threshold",
+        type=int,
+        default=15,
+        help="NXDOMAIN responses per window that trigger a DNS burst alert (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--dns-entropy-threshold",
+        type=float,
+        default=3.5,
+        help="Shannon entropy threshold for long DNS tunneling queries (default: %(default)s)",
+    )
+    parser.add_argument(
         "--alert-cooldown",
         type=float,
         default=30.0,
         help="Min seconds between accepted alerts of the same kind/source (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--allowlist",
+        default="",
+        help="Comma-separated IP/CIDR allowlist or path to newline-delimited allowlist file",
     )
     parser.add_argument(
         "--no-ui",
@@ -218,7 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=list(BPF_PRESETS.keys()),
         default="",
-        help="Predefined BPF filter preset (web, dns, non-lan, suspicious-ports)",
+        help="Predefined BPF filter preset (all, web, dns, non-lan, suspicious-ports)",
     )
     parser.add_argument(
         "--engine",
@@ -229,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--threat-feed",
         default="",
-        help="Optional threat intelligence feed file (.json or .txt IP list)",
+        help="Optional threat intelligence feed file (.json or .txt IP/CIDR list)",
     )
     parser.add_argument(
         "--asn-db",
@@ -254,13 +284,7 @@ def _load_config(path: str) -> dict:
 
 
 def _apply_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    """Merge TOML config values as defaults; explicit CLI flags always win.
-
-    A key only takes effect when the corresponding CLI flag was not given
-    (i.e. the parsed value still equals the built-in default). Both
-    ``syn-threshold`` and ``syn_threshold`` spellings are accepted and
-    values are coerced with the argparse action's declared type.
-    """
+    """Merge TOML config values as defaults; explicit CLI flags always win."""
     if not args.config:
         return
     cfg = _load_config(args.config)
@@ -273,13 +297,15 @@ def _apply_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         if dest == "config" or dest == "version":
             continue
         if cli_value != defaults[dest]:
-            continue  # explicit CLI flag beats the config file
+            continue
         action = actions.get(dest)
         if action is None:
             continue
         value = cfg.get(dest, cfg.get(dest.replace("_", "-")))
         if value is None:
             continue
+        if dest == "allowlist" and isinstance(value, list):
+            value = ",".join(str(x) for x in value)
         value_type = action.type
         if callable(value_type) and not isinstance(value, bool):
             try:
@@ -293,6 +319,22 @@ def _apply_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
             f"panopticon: config {args.config} set {', '.join(sorted(applied))}",
             file=sys.stderr,
         )
+
+
+def _parse_allowlist(spec: str) -> list[str]:
+    """Parse allowlist from a file path or comma-separated IP/CIDR string."""
+    raw = spec.strip()
+    if not raw:
+        return []
+    if os.path.isfile(raw):
+        try:
+            with open(raw, encoding="utf-8") as fh:
+                return [
+                    line.strip() for line in fh if line.strip() and not line.strip().startswith("#")
+                ]
+        except OSError:
+            return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 def _load_tags(store: StateStore, path: str) -> None:
@@ -319,31 +361,88 @@ def _save_tags(store: StateStore, path: str) -> None:
         print(f"panopticon: could not save tags file {path}: {exc}", file=sys.stderr)
 
 
+def _write_summary(path: str, source: str, store: StateStore) -> None:
+    """Write a structured JSON session summary for CI / forensic automation."""
+    telemetry = store.snapshot_telemetry()
+    talkers = store.snapshot_talkers()
+    alerts = store.snapshot_alerts()
+    ranked = rank_talkers(talkers, metric="bytes")[:20]
+
+    payload = {
+        "tool": {"name": "panopticon", "version": __version__},
+        "source": source,
+        "telemetry": telemetry,
+        "top_talkers": [
+            {
+                "ip": ip,
+                "pkts": stats.get("pkts", 0),
+                "bytes": stats.get("bytes", 0),
+                "name": stats.get("name", ""),
+                "geo": stats.get("geo", ""),
+                "asn": stats.get("asn", ""),
+                "org": stats.get("org", ""),
+                "tags": stats.get("tags", []),
+            }
+            for ip, stats in ranked
+        ],
+        "alerts_by_kind": dict(Counter(a.kind for a in alerts)),
+        "alerts_by_severity": dict(Counter(a.severity for a in alerts)),
+        "alerts": [
+            {
+                "time": a.time,
+                "severity": a.severity,
+                "kind": a.kind,
+                "src": a.src,
+                "dst": a.dst,
+                "summary": a.summary,
+            }
+            for a in alerts
+        ],
+    }
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+    except OSError as exc:
+        print(f"panopticon: could not write summary file {path}: {exc}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _apply_config(parser, args)
 
-    interface = args.interface or auto_detect_interface()
-    if not interface:
-        print(
-            "panopticon: no capture interface found (install libpcap/Npcap).",
-            file=sys.stderr,
-        )
-        return 2
+    pcap_path = (args.pcap or "").strip()
+    replay_mode = bool(pcap_path)
 
-    problem = preflight(interface)
-    if problem:
-        print(f"panopticon: {problem}", file=sys.stderr)
-        return 2
+    if replay_mode:
+        if not os.path.isfile(pcap_path):
+            print(f"panopticon: PCAP file not found: {pcap_path}", file=sys.stderr)
+            return 2
+        interface = f"pcap:{os.path.basename(pcap_path)}"
+    else:
+        interface = args.interface or auto_detect_interface()
+        if not interface:
+            print(
+                "panopticon: no capture interface found (install libpcap/Npcap).",
+                file=sys.stderr,
+            )
+            return 2
 
-    if args.preset and not args.filter:
-        args.filter = resolve_preset_filter(args.preset)
+        problem = preflight(interface)
+        if problem:
+            print(f"panopticon: {problem}", file=sys.stderr)
+            return 2
 
-    bpf_problem = validate_bpf_filter(interface, args.filter or None)
-    if bpf_problem:
-        print(f"panopticon: {bpf_problem}", file=sys.stderr)
-        return 2
+        if args.preset and not args.filter:
+            args.filter = resolve_preset_filter(args.preset)
+
+        bpf_problem = validate_bpf_filter(interface, args.filter or None)
+        if bpf_problem:
+            print(f"panopticon: {bpf_problem}", file=sys.stderr)
+            return 2
 
     clock = Clock()
     resolver = HostnameResolver(enabled=args.resolve_hosts)
@@ -372,6 +471,8 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    allowlist = _parse_allowlist(args.allowlist)
     detector = DetectorEngine(
         store,
         detectors=[
@@ -398,9 +499,14 @@ def main(argv: list[str] | None = None) -> int:
                 window=args.portknock_window,
             ),
             ThreatIntelDetector(enricher=enricher),
+            DnsAnomalyDetector(
+                entropy_threshold=args.dns_entropy_threshold,
+                nxdomain_threshold=args.dns_nxdomain_threshold,
+            ),
         ],
         cooldown=args.alert_cooldown,
         clock=clock,
+        allowlist=allowlist,
     )
     worker = PipelineWorker(
         packet_queue,
@@ -409,15 +515,26 @@ def main(argv: list[str] | None = None) -> int:
         detector=detector,
         alert_exporter=alert_exporter,
     )
-    sniffer_kwargs: dict = {"bpf_filter": args.filter or None}
-    if getattr(args, "engine", "scapy") != "scapy":
-        sniffer_kwargs["engine"] = args.engine
-    sniffer = Sniffer(
-        interface,
-        packet_queue,
-        store,
-        **sniffer_kwargs,
-    )
+
+    sniffer: Any
+    if replay_mode:
+        sniffer = PcapReplaySniffer(
+            pcap_path,
+            packet_queue,
+            store,
+            replay_speed=args.replay_speed,
+            preset_key=args.preset or "",
+        )
+    else:
+        sniffer_kwargs: dict = {"bpf_filter": args.filter or None}
+        if getattr(args, "engine", "scapy") != "scapy":
+            sniffer_kwargs["engine"] = args.engine
+        sniffer = Sniffer(
+            interface,
+            packet_queue,
+            store,
+            **sniffer_kwargs,
+        )
 
     shutdown = threading.Event()
     keyboard_stop = threading.Event()
@@ -433,13 +550,20 @@ def main(argv: list[str] | None = None) -> int:
     controls = UIControls(store, enable_kill=args.enable_kill)
     keyboard = None
     if not args.no_ui:
-        keyboard = KeyboardWatcher(keyboard_stop, on_key=controls.feed).start()
-    print(
-        f"panopticon: capturing on {interface}"
-        + (f" with BPF filter {args.filter!r}" if args.filter else "")
-        + (" — resolving hostnames" if args.resolve_hosts else "")
-        + " — Ctrl+C or q to stop"
-    )
+        keyboard = KeyboardWatcher(
+            keyboard_stop,
+            on_key=controls.feed,
+            is_prompt_active=lambda: controls.prompt is not None,
+        ).start()
+    if replay_mode:
+        print(f"panopticon: replaying PCAP {pcap_path} (speed={args.replay_speed or 'max'})")
+    else:
+        print(
+            f"panopticon: capturing on {interface}"
+            + (f" with BPF filter {args.filter!r}" if args.filter else "")
+            + (" — resolving hostnames" if args.resolve_hosts else "")
+            + " — Ctrl+C or q to stop"
+        )
 
     reported_worker_errors = 0
     drained = 0
@@ -447,8 +571,15 @@ def main(argv: list[str] | None = None) -> int:
     def run_loop():
         nonlocal reported_worker_errors
         while not shutdown.is_set() and not keyboard_stop.is_set():
-            shutdown.wait(args.refresh)
-            now = clock.now()
+            if (
+                replay_mode
+                and args.no_ui
+                and getattr(sniffer, "finished", False)
+                and packet_queue.empty()
+            ):
+                break
+            shutdown.wait(0.05 if (replay_mode and args.no_ui) else args.refresh)
+            mono_now = clock.now()
             if keyboard_stop.is_set():
                 break
             if sniffer.capture_failed:
@@ -464,17 +595,19 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 reported_worker_errors = worker.error_count
-            store.flush_velocity(now)
-            store.prune(now)
-            worker.prune(now)
+            store.flush_velocity(mono_now)
+            # Use epoch wall-clock for live capture (matches pkt.time) and
+            # stream event time for PCAP replay so historical traces are not purged.
+            prune_now = store.latest_event_time() if replay_mode else time.time()
+            if prune_now is not None:
+                store.prune(prune_now)
+                worker.prune(prune_now)
             store.pump_hostnames()
 
     try:
         if args.no_ui:
             run_loop()
         else:
-            # Drive the dashboard from Live's refresh thread, which reads
-            # store snapshots only; the maintenance loop runs alongside it.
             ui_refresh_per_second = 1.0 / max(args.refresh, 1e-3)
             dashboard = build_dashboard(
                 store,
@@ -500,19 +633,22 @@ def main(argv: list[str] | None = None) -> int:
         for exporter in exporters:
             try:
                 exporter.close()
-            except Exception as exc:  # noqa: BLE001 - contained, see #9
+            except Exception as exc:  # noqa: BLE001
                 print(
                     f"panopticon: could not close exporter {type(exporter).__name__}: {exc}",
                     file=sys.stderr,
                 )
         try:
             alert_exporter.close()
-        except Exception as exc:  # noqa: BLE001 - contained, see #9
+        except Exception as exc:  # noqa: BLE001
             print(f"panopticon: could not close alert log {alert_path}: {exc}", file=sys.stderr)
         if args.tags_file:
             _save_tags(store, args.tags_file)
 
     store.flush_velocity(clock.now())
+    if args.export_summary:
+        _write_summary(args.export_summary, pcap_path or interface, store)
+
     telemetry = store.snapshot_telemetry()
     print(
         f"panopticon: stopped — {telemetry['total_packets']} packets, "

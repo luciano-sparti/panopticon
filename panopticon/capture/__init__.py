@@ -1,4 +1,4 @@
-"""Live packet capture support (preflight + async sniffer)."""
+"""Live packet capture and offline PCAP replay support."""
 
 from .presets import (
     BPF_PRESETS,
@@ -6,6 +6,7 @@ from .presets import (
     match_preset_event,
     resolve_preset_filter,
 )
+from .replay import PcapReplaySniffer
 from .sniffer import (
     CAP_NET_RAW,
     Sniffer,
@@ -18,6 +19,7 @@ from .sniffer import (
 __all__ = [
     "BPF_PRESETS",
     "CAP_NET_RAW",
+    "PcapReplaySniffer",
     "Sniffer",
     "auto_detect_interface",
     "get_preset",

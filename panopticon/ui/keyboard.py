@@ -56,11 +56,13 @@ class KeyboardWatcher:
         stdin=None,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         on_key: Callable[[bytes], None] | None = None,
+        is_prompt_active: Callable[[], bool] | None = None,
     ) -> None:
         self._stop = stop_event
         self._stdin = stdin if stdin is not None else sys.stdin
         self._poll = poll_interval
         self._on_key = on_key
+        self._is_prompt_active = is_prompt_active
         self._exit = threading.Event()
         self._thread: threading.Thread | None = None
         self._termios_restore = None
@@ -159,8 +161,9 @@ class KeyboardWatcher:
                 return
             if not data:  # EOF
                 return
+            prompt_active = self._prompt_open()
             self._notify(data)
-            if self._contains_quit(data):
+            if not prompt_active and self._contains_quit(data):
                 self._stop.set()
             self._drain()
 
@@ -182,8 +185,9 @@ class KeyboardWatcher:
                 return
             if not chunk:
                 return
+            prompt_active = self._prompt_open()
             self._notify(chunk)
-            if self._contains_quit(chunk):
+            if not prompt_active and self._contains_quit(chunk):
                 self._stop.set()
 
     def _run_windows(self) -> None:
@@ -191,8 +195,9 @@ class KeyboardWatcher:
             try:
                 if msvcrt.kbhit():  # type: ignore[attr-defined]
                     ch = msvcrt.getwch()  # type: ignore[attr-defined]
+                    prompt_active = self._prompt_open()
                     self._notify(ch.encode("utf-8", errors="replace"))
-                    if ch in WINDOWS_QUIT_KEYS:
+                    if not prompt_active and ch in WINDOWS_QUIT_KEYS:
                         self._stop.set()
             except Exception:  # noqa: BLE001 - console input went away
                 return
@@ -201,6 +206,14 @@ class KeyboardWatcher:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _prompt_open(self) -> bool:
+        if self._is_prompt_active is None:
+            return False
+        try:
+            return bool(self._is_prompt_active())
+        except Exception:  # noqa: BLE001
+            return False
 
     def _notify(self, data: bytes) -> None:
         """Forward raw key bytes to the registered handler, if any."""

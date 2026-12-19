@@ -14,7 +14,7 @@
 #   ./demo.sh pytest     # a single step, by name
 #   ./demo.sh 2          # ... or by number (1..7)
 #
-# Steps: 1 pytest · 2 help · 3 preflight · 4 parse · 5 detect · 6 export · 7 live
+# Steps: 1 pytest · 2 help · 3 preflight · 4 parse · 5 detect · 6 export · 7 replay · 8 live
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -71,7 +71,7 @@ have_capture_privs() {
 
 # ── step selection ────────────────────────────────────────────────────────────
 STEP="${1:-all}"
-names=(pytest help preflight parse detect export live)
+names=(pytest help preflight parse detect export replay live)
 if [[ "$STEP" =~ ^[0-9]+$ ]]; then
   num=$((10#$STEP))
   if (( num < 1 || num > ${#names[@]} )); then
@@ -91,19 +91,19 @@ want() { [[ "$STEP" == "all" || "$STEP" == "$1" ]]; }
 
 # ── 1. unit tests ─────────────────────────────────────────────────────────────
 if want pytest; then
-  section "1/7 — pytest (full unit + integration suite, no root)"
+  section "1/8 — pytest (full unit + integration suite, no root)"
   "$PYEXEC" -m pytest panopticon/tests -q
 fi
 
 # ── 2. CLI help ───────────────────────────────────────────────────────────────
 if want help; then
-  section "2/7 — panopticon.analyzer --help (every flag)"
+  section "2/8 — panopticon.analyzer --help (every flag)"
   run_py panopticon.analyzer --help
 fi
 
 # ── 3. preflight abort (no root) ──────────────────────────────────────────────
 if want preflight; then
-  section "3/7 — preflight without privileges (should abort cleanly, exit 2)"
+  section "3/8 — preflight without privileges (should abort cleanly, exit 2)"
   if have_capture_privs; then
     note "Running with capture privileges already — the unprivileged abort path"
     note "cannot be demonstrated here. Use step 7 (LIVE) to exercise real capture."
@@ -119,28 +119,58 @@ fi
 
 # ── 4. parser smoke (synthetic packets) ───────────────────────────────────────
 if want parse; then
-  section "4/7 — parser smoke test (craft synthetic TCP/UDP/ICMP + junk)"
+  section "4/8 — parser smoke test (craft synthetic TCP/UDP/ICMP + junk)"
   run_py panopticon.tests._smoke_parse
 fi
 
 # ── 5. detection smoke (synthetic events → alerts) ────────────────────────────
 if want detect; then
-  section "5/7 — detection smoke test (feed a SYN scan + plaintext + high-port)"
+  section "5/8 — detection smoke test (feed a SYN scan + plaintext + high-port)"
   run_py panopticon.tests._smoke_detect
 fi
 
 # ── 6. exporter round-trip (PCAP + CSV from synthetic frames) ─────────────────
 if want export; then
-  section "6/7 — exporter round-trip (write + re-read .pcap and .csv)"
+  section "6/8 — exporter round-trip (write + re-read .pcap and .csv)"
   run_py panopticon.tests._smoke_export
 fi
 
-# ── 7. live capture (optional, requires root) ────────────────────────────────
+# ── 7. offline PCAP replay + DNS tunneling + Threat Intel + JSON summary ─────
+if want replay; then
+  section "7/8 — offline PCAP replay (--pcap, DNS anomaly, threat intel & --export-summary)"
+  "$PYEXEC" -c "
+import struct
+from scapy.layers.inet import IP, TCP, UDP
+from scapy.layers.l2 import Ether
+from scapy.packet import Raw
+from scapy.utils import wrpcap
+
+def enc(d):
+    return b''.join(bytes([len(p)]) + p.encode() for p in d.split('.')) + b'\x00'
+
+tunnel_q = struct.pack('>HHHHHH', 0x42, 0x0100, 1, 0, 0, 0) + enc('9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928.exfil.evil.test') + struct.pack('>HH', 1, 1)
+pkts = [
+    Ether() / IP(src='10.0.0.5', dst='8.8.8.8') / UDP(sport=51000, dport=53) / Raw(tunnel_q),
+    Ether() / IP(src='10.0.0.5', dst='194.26.29.112') / TCP(sport=51001, dport=443, flags='S'),
+]
+wrpcap('$WORKDIR/demo_input.pcap', pkts)
+"
+  run_py panopticon.analyzer \
+    --pcap "$WORKDIR/demo_input.pcap" \
+    --no-ui \
+    --export-pcap "$WORKDIR/replay.pcap" \
+    --export-csv "$WORKDIR/replay.csv" \
+    --export-alerts "$WORKDIR/replay.alerts.jsonl" \
+    --export-summary "$WORKDIR/summary.json"
+  note "summary.json generated ($(stat -c%s "$WORKDIR/summary.json") bytes)"
+fi
+
+# ── 8. live capture (optional, requires root) ────────────────────────────────
 if want live; then
   if [[ "${LIVE:-0}" != "1" ]]; then
     note "Skipping live capture. Re-run with LIVE=1 and sudo to exercise real sniffing."
   else
-    section "7/7 — live capture (5s on auto-detected interface, needs root)"
+    section "8/8 — live capture (5s on auto-detected interface, needs root)"
     note "Writes $WORKDIR/session.pcap and $WORKDIR/session.csv, then stops."
     note "Uses the venv python explicitly under sudo (sudo drops the venv from PATH)."
     sudo "$VENV_DIR/bin/python" -m panopticon.analyzer \

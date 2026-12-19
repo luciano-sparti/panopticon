@@ -83,13 +83,19 @@ def match_preset_event(event: PacketEvent, preset_key: str) -> bool:
         return event.proto in ("udp", "tcp") and (event.sport == 53 or event.dport == 53)
 
     if key == "non-lan":
-        # Returns True if either src or dst is non-LAN / external
+        # Returns True if either src or dst is non-LAN / globally routable
         for ip_str in (event.src, event.dst):
             if not ip_str:
                 continue
             try:
                 addr = ipaddress.ip_address(ip_str)
-                if not any(addr in net for net in _RFC1918_NETWORKS) and not addr.is_loopback:
+                if (
+                    not addr.is_private
+                    and not addr.is_loopback
+                    and not addr.is_link_local
+                    and not addr.is_multicast
+                    and not any(addr in net for net in _RFC1918_NETWORKS)
+                ):
                     return True
             except ValueError:
                 continue

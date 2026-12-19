@@ -63,7 +63,9 @@ It gives system administrators, security engineers, and developers an immediate,
 
 ### 📡 High-Throughput Packet Ingestion
 - **Linux `AF_PACKET` Capture Engine**: Raw Linux socket capture backend bypassing user-space libpcap overhead, with transparent fallback to Scapy.
-- **Dynamic BPF Filter Presets**: Cycle instantly through pre-compiled BPF filter profiles (`ALL`, `WEB`, `DNS`, `SSH/TELNET`, `NON-LAN`, `HIGH-PORTS`) on the fly with the `f` hotkey.
+- **Dynamic BPF Filter Presets**: Cycle instantly through pre-compiled BPF filter profiles (`all`, `web`, `dns`, `non-lan`, `suspicious-ports`) on the fly with the `f` hotkey.
+- **Offline PCAP Replay (`--pcap`)**: Analyze recorded `.pcap`/`.pcapng` captures at full speed or paced playback (`--replay-speed`) with zero root privileges.
+- **Wire-Level DNS Intelligence**: Pure-byte DNS parser extracting queries, response codes, and `A`/`AAAA` IP→domain mappings straight from the wire.
 - **Asynchronous Decoupled Capture**: Dedicated background daemon thread with non-blocking queueing, preventing packet drops during network bursts.
 - **Fail-Fast BPF Preflight**: Validates Berkeley Packet Filter (BPF) expressions up-front before starting capture to prevent runtime capture errors.
 - **Wire-Fidelity Extraction**: Captures raw byte fidelity (`pkt.original`) directly into streaming PCAP output without re-serialization artifacts.
@@ -73,7 +75,8 @@ It gives system administrators, security engineers, and developers an immediate,
 ### 📊 Real-Time Interactive Dashboard
 - **4-Pane Live Layout**: Live packet stream, ranked top talkers, real-time EWMA velocity telemetry, and active security alerts.
 - **Single-Pane Zoom Modes**: Focus instantly into any panel (`1` Stream, `2` Talkers, `3` Alerts, `4` Telemetry) with `Tab` or number keys.
-- **Live Stream Freeze**: Hit `Space` to freeze the packet stream for forensic inspection while background capture continues uninterrupted.
+- **Live Stream Search & Freeze**: Press `/` to filter the live packet stream by IP, port, protocol, SNI, DNS query, or tag (`Esc` clears), or hit `Space` to freeze the stream for forensic inspection while background capture continues uninterrupted.
+- **Velocity Sparklines**: Real-time `pp/s` and `B/s` history sparklines rendered directly in the Telemetry pane.
 - **Top-Talker Normalization**: Visual activity block bars normalized against a decaying peak (`PEAK_DECAY`) so transient spikes remain comparable.
 
 ### 🛡️ Heuristic Intrusion Detection (NIDS)
@@ -82,7 +85,8 @@ It gives system administrators, security engineers, and developers an immediate,
 - **Beaconing & C2 Heartbeats**: Statistical inter-arrival jitter analysis (`fmean`) detecting automated periodic connections.
 - **Cleartext Credential Exposure**: Real-time payload inspection surfacing unencrypted protocols and exposed authorization headers (`Authorization:`, `USER`, `PASS`).
 - **Horizontal Port Sweeps**: Catches port-knocking and connect-sweep sweeps against local hosts.
-- **Bandwidth Abuse Tripwire**: Triggers alerts when a host exceeds volume-per-window thresholds.
+- **DNS Tunneling & NXDOMAIN/DGA Bursts**: Flags high-entropy/oversized DNS tunneling labels (`dns_tunnel`) and rapid NXDOMAIN lookup bursts (`dns_nxdomain_burst`).
+- **IP & CIDR Threat Intelligence**: Flags connections to malicious IPs, Tor exit nodes, botnets, and custom CIDR feeds (`--threat-feed`), with per-target alert deduplication and IP/CIDR allowlisting (`--allowlist`).
 
 ### 🔍 Deep Host Inspector & Identity
 - **Modal Drilldown**: Press `Enter` on any talker to open a deep-dive modal showing active sessions, contacted ports, classification, and alert history.
@@ -93,7 +97,7 @@ It gives system administrators, security engineers, and developers an immediate,
 ### 🗄️ Forensics & Streaming Export
 - **Concurrent PCAP Writer**: Writes raw captured frames with automatic DLT link-layer inference (`Ethernet`, `IPv4`, `IPv6`).
 - **Flow CSV Log**: Streams per-packet flow records (`ts`, `src`, `dst`, `proto`, `sport`, `dport`, `service`, `size`) in append-only CSV form.
-- **Alert JSONL Stream**: Streams security alerts into machine-parseable JSONL format (`session.alerts.jsonl`) for SIEM integration.
+- **Session Summary JSON**: Export a structured forensic session summary (`--export-summary report.json`) containing telemetry, top talkers with Geo/ASN, and alert breakdowns by kind and severity.
 
 ---
 
@@ -181,6 +185,9 @@ sudo "$VIRTUAL_ENV/bin/python" -m panopticon.analyzer --export-pcap /tmp/capture
 # Persist talker tags across restarts
 sudo "$VIRTUAL_ENV/bin/python" -m panopticon.analyzer --tags-file ~/.panopticon_tags.json
 
+# Offline forensic analysis of a recorded PCAP (no root required)
+python -m panopticon.analyzer --pcap capture.pcap --no-ui --export-summary summary.json
+
 # Headless mode for CI / scripts (no TUI)
 sudo "$VIRTUAL_ENV/bin/python" -m panopticon.analyzer --no-ui
 ```
@@ -209,9 +216,10 @@ The dashboard is non-blocking and fully controllable via hotkeys:
 | Key | Action | Description |
 | :--- | :--- | :--- |
 | `q` / `Ctrl+C` | **Quit** | Drains queues, closes capture sockets, and flushes all exports to disk. |
-| `↑` / `↓` (or `j` / `k`) | **Select Talker** | Moves the cursor highlight across top talkers. |
+| `↑` / `↓` (or `j`, `Ctrl+N`/`Ctrl+P`) | **Select Talker** | Moves the cursor highlight across top talkers (`k` is reserved for scoped kill). |
+| `/` | **Search Stream** | Opens an inline filter matching IP, port, protocol, service, SNI, DNS query, or tag (`Esc` clears). |
 | `Space` | **Freeze / Resume** | Freezes the stream display for inspection (`PAUSED` ⇄ `LIVE`). |
-| `f` | **Cycle BPF Preset** | Cycles through active capture presets (`ALL` $\rightarrow$ `WEB` $\rightarrow$ `DNS` $\rightarrow$ `SSH` $\rightarrow$ `NON-LAN` $\rightarrow$ `HIGH-PORTS`). |
+| `f` | **Cycle BPF Preset** | Cycles through capture presets (`all` $\rightarrow$ `web` $\rightarrow$ `dns` $\rightarrow$ `non-lan` $\rightarrow$ `suspicious-ports`). |
 | `m` | **Toggle Metric** | Toggles talker sorting between **Bytes** and **Packets**. |
 | `1` – `4` | **Zoom Panel** | Zooms into **1** (Stream), **2** (Talkers), **3** (Alerts), or **4** (Telemetry). |
 | `0` / `Tab` | **Restore / Cycle** | Restores the default 4-pane layout or cycles through zoom views. |
@@ -259,27 +267,41 @@ export_alerts = "session.alerts.jsonl"
 |---|---|---|---|
 | `--config` | | Path to TOML config file | `panopticon.toml` |
 | `--interface` | `-i` | Network interface to sniff on | Auto-detected |
+| `--pcap` | | Replay an offline `.pcap`/`.pcapng` file (no root needed) | None |
+| `--replay-speed` | | Replay speed multiplier (`0` = max speed, `1` = real-time) | `0.0` |
 | `--filter` | | BPF packet filter expression (e.g. `"tcp port 80"`) | None |
+| `--preset` | | Built-in BPF preset (`all`, `web`, `dns`, `non-lan`, `suspicious-ports`) | None |
+| `--engine` | | Ingestion backend (`scapy` or Linux `af_packet`) | `scapy` |
 | `--refresh` | | State store maintenance interval (seconds) | `0.5` |
 | `--queue-size` | | Ingestion queue depth before dropping frames | `10000` |
 | `--syn-threshold` | | Unresponded SYNs triggering scan alert | `20` |
 | `--syn-window` | | Sliding window (s) for SYN scanning | `5.0` |
 | `--high-port` | | Port threshold for high-port alerts | `49152` |
+| `--dns-nxdomain-threshold` | | NXDOMAIN responses per window triggering DNS burst alert | `15` |
+| `--dns-entropy-threshold` | | Shannon entropy threshold for long DNS tunneling queries | `3.5` |
 | `--alert-cooldown` | | Cooldown between identical alerts (s) | `30.0` |
+| `--allowlist` | | Comma-separated IP/CIDR allowlist or path to allowlist file | None |
+| `--threat-feed` | | Custom IP/CIDR threat intelligence feed (`.json` or `.txt`) | None |
+| `--asn-db` | | Custom GeoIP / ASN CIDR database (`.json` or `.csv`) | None |
+| `--export-pcap` | | Output path for raw PCAP frames | `session.pcap` |
+| `--export-csv` | | Output path for flow CSV log | `session.csv` |
+| `--export-alerts` | | Output path for alert JSONL stream | `session.alerts.jsonl` |
+| `--export-summary` | | Optional JSON path for structured session summary | None |
 | `--resolve-hosts` | | Enable background reverse DNS lookups | Off |
 | `--enable-kill` | | Enable scoped process termination key (`k`) | Off |
 | `--tags-file` | | JSON file path for persistent tags | None |
 | `--no-ui` | | Headless mode (disables TUI for CI/scripts) | Off |
+| `--version` | | Print Panopticon version and exit | — |
 
 ---
 
 ## 🛡️ Detection Engine
 
-Panopticon runs seven heuristic detectors concurrently on every packet:
+Panopticon runs nine heuristic detectors concurrently on every packet:
 
 ```mermaid
 flowchart TD
-    Packet["Captured Packet (PacketEvent)"] --> Engine["Detector Engine"]
+    Packet["Captured Packet (PacketEvent)"] --> Engine["Detector Engine (Allowlist + Cooldown)"]
     Engine --> SynScan["SYN-Scan Detector\n(Unresponded SYNs)"]
     Engine --> ScanProbe["Stealth Probe Detector\n(FIN / NULL / Xmas)"]
     Engine --> Plaintext["Plaintext Detector\n(Port & Credential Scan)"]
@@ -287,8 +309,10 @@ flowchart TD
     Engine --> Beacon["Beaconing Detector\n(Interval Jitter Analysis)"]
     Engine --> Bandwidth["Bandwidth Detector\n(Volume Tripwire)"]
     Engine --> PortKnock["Port-Knock Detector\n(Target Sweep Detection)"]
+    Engine --> ThreatIntel["Threat Intel Detector\n(IP & CIDR Feeds)"]
+    Engine --> DnsAnomaly["DNS Anomaly Detector\n(Tunneling & NXDOMAIN/DGA)"]
     
-    SynScan & ScanProbe & Plaintext & HighPort & Beacon & Bandwidth & PortKnock --> Cooldown["Engine Cooldown & Deduplication"]
+    SynScan & ScanProbe & Plaintext & HighPort & Beacon & Bandwidth & PortKnock & ThreatIntel & DnsAnomaly --> Cooldown["Engine Cooldown & Deduplication"]
     Cooldown --> Store["StateStore Alert Buffer"]
     Cooldown --> JSONL["session.alerts.jsonl"]
 ```
@@ -328,9 +352,9 @@ flowchart LR
 
 ### Technical Highlights
 
-- **Single-Pass Dissection**: Transport payload bytes are pre-extracted once during parsing on [`PacketEvent`](file:///home/aredain/Projects/panopticon/panopticon/core/event.py#L12-L46) to eliminate redundant layer slicing across detectors.
+- **Single-Pass Dissection**: Transport payload bytes are pre-extracted once during parsing on [`PacketEvent`](panopticon/core/event.py) to eliminate redundant layer slicing across detectors.
 - **Copy-on-Write Snapshots**: All UI render methods consume lightweight shallow copies of immutable frozen dataclasses, completely preventing thread lock contention without paying for `deepcopy`.
-- **Injected Monotonic Clock**: Detection sliding windows use packet timestamps while store housekeeping uses a monotonic clock ([`Clock`](file:///home/aredain/Projects/panopticon/panopticon/core/clock.py#L22-L41)) to prevent clock drift or NTP adjustments from corrupting state.
+- **Injected Monotonic Clock**: Detection sliding windows use packet timestamps while velocity housekeeping uses a monotonic clock ([`Clock`](panopticon/core/clock.py)) to prevent clock drift or NTP adjustments from corrupting rate estimates.
 - **Kernel Introspection**: Process attribution walks `/proc/<pid>/fd` directly to match `/proc/net/{tcp,udp}` socket inodes without spawning external subshells (`ss`/`lsof`).
 
 ---

@@ -44,6 +44,9 @@ class PacketEvent:
     hostname: str = ""
     hostname_ip: str = ""
     sni: str = ""
+    dns_query: str = ""
+    dns_rcode: int = 0
+    dns_answers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

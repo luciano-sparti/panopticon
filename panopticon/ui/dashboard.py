@@ -77,6 +77,29 @@ def render_header(
     return header
 
 
+def _event_matches_search(event, query: str, talkers: dict[str, dict]) -> bool:
+    q = query.lower()
+    fields = [
+        event.src,
+        event.dst,
+        event.proto,
+        event.service,
+        str(event.sport),
+        str(event.dport),
+        event.sni,
+        event.dns_query,
+        event.hostname,
+    ]
+    for ip in (event.src, event.dst):
+        t = talkers.get(ip)
+        if t:
+            if t.get("name"):
+                fields.append(str(t["name"]))
+            for tag in t.get("tags", ()):
+                fields.append(str(tag))
+    return any(q in f.lower() for f in fields if f)
+
+
 def build_layout(
     store: StateStore,
     top_n: int = DEFAULT_TOP_TALKERS,
@@ -85,6 +108,9 @@ def build_layout(
     capture_info: dict | None = None,
     rates: dict[str, float] | None = None,
     bar_peak: float | None = None,
+    talkers: dict[str, dict] | None = None,
+    telemetry: dict | None = None,
+    sparkline: list[tuple[float, float]] | None = None,
 ) -> Layout:
     """Build the dashboard ``Layout`` and populate it from live snapshots.
 
@@ -99,8 +125,8 @@ def build_layout(
     paused = controls.paused if controls is not None else False
 
     events = stream_events if stream_events is not None else store.snapshot_stream()
-    talkers = store.snapshot_talkers()
-    telemetry = store.snapshot_telemetry()
+    talkers_snap = talkers if talkers is not None else store.snapshot_talkers()
+    telemetry_snap = telemetry if telemetry is not None else store.snapshot_telemetry()
     alerts = store.snapshot_alerts()
     footer = render_footer(controls.footer_text if controls is not None else "")
     view_name = VIEW_MODE_NAMES.get(view_mode, VIEW_MODE_NAMES[0])
@@ -138,8 +164,9 @@ def build_layout(
         first_seen = min((e.timestamp for e in host_events), default=None)
         flow = store.snapshot_flow(inspecting_ip)
         sessions = store.snapshot_sessions(ip=inspecting_ip, limit=20)
-        talker_data = talkers.get(inspecting_ip)
+        talker_data = talkers_snap.get(inspecting_ip)
         tags = store.tags_for(inspecting_ip)
+        threat_info = store.lookup_threat(inspecting_ip)
         split_with_header(("inspector", {"ratio": 1}))
         layout["inspector"].update(
             Panel(
@@ -153,6 +180,7 @@ def build_layout(
                     proto_mix=proto_mix,
                     first_seen=first_seen,
                     sessions=sessions,
+                    threat_info=threat_info,
                 ),
                 title=f"Inspector — {inspecting_ip}",
             )
@@ -162,20 +190,26 @@ def build_layout(
         return layout
 
     active_preset = getattr(controls, "active_preset", "all") if controls is not None else "all"
+    stream_search = getattr(controls, "stream_search", "") if controls is not None else ""
+    title_badges: list[str] = []
     if active_preset and active_preset != "all":
         events = [e for e in events if match_preset_event(e, active_preset)]
         preset_info = get_preset(active_preset)
         p_name = preset_info["name"] if preset_info else active_preset
-        stream_title = f"Stream [Filter: {p_name}]" + (" [⏸ PAUSED]" if paused else " [LIVE]")
-    else:
-        stream_title = "Stream [⏸ PAUSED]" if paused else "Stream [LIVE]"
+        title_badges.append(f"[Filter: {p_name}]")
+    if stream_search:
+        events = [e for e in events if _event_matches_search(e, stream_search, talkers_snap)]
+        title_badges.append(f"[Search: {stream_search}]")
+    title_badges.append("[⏸ PAUSED]" if paused else "[LIVE]")
+    stream_title = "Stream " + " ".join(title_badges)
+
     stream_panel = Panel(
         render_stream_table(events, self_ips=store.self_ips()),
         title=stream_title,
     )
     talkers_panel = Panel(
         render_top_talkers(
-            talkers,
+            talkers_snap,
             top_n=top_n,
             metric=metric,
             selected=selected,
@@ -184,7 +218,10 @@ def build_layout(
         ),
         title="Talkers",
     )
-    telemetry_panel = Panel(render_telemetry(telemetry), title="Telemetry")
+    telemetry_panel = Panel(
+        render_telemetry(telemetry_snap, sparkline=sparkline),
+        title="Telemetry",
+    )
 
     crit_count = sum(1 for a in alerts if a.severity.lower() == "critical")
     filter_label = {
@@ -301,7 +338,7 @@ class Dashboard:
         """True while the Live display is active."""
         return self._live is not None
 
-    def _derive_analytics(self, talkers, telemetry):
+    def _derive_analytics(self, talkers: dict[str, dict], telemetry: dict) -> dict[str, float]:
         """Per-talker rates, decaying peak, sparkline sample (per tick)."""
         now = time.monotonic()
         rates: dict[str, float] = {}
@@ -357,6 +394,9 @@ class Dashboard:
             capture_info=info,
             rates=rates,
             bar_peak=self._peak,
+            talkers=talkers,
+            telemetry=telemetry,
+            sparkline=list(self._spark),
         )
 
     def start(self) -> None:
